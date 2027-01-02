@@ -29,6 +29,46 @@ test('quality workflow runs for pull requests and maintained branches', () => {
 });
 
 /** 前置真实工作流和双语 README；验证每次上传均使用自建地址及仓库 Secret，上传失败会阻断，并验证徽章指向同一仓库；只读无清理。 */
+// 契约回归覆盖率必须来自通过的检查，并同时具备主分支手动执行和显式开关。
+const contractUploadGate = "${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}";
+
+/** 无需凭据，解析仓库工作流，核对所有外部覆盖率写入仅限显式授权的主分支手动事件；不产生文件。 */
+test('disable all external coverage uploads by default, including pull requests', () => {
+  const uploads = Object.values(workflow.jobs).flatMap(job => job.steps)
+    .filter(step => step.uses?.startsWith('codecov/'));
+  assert.equal(uploads.length, 28);
+  for (const step of uploads) {
+    const profile = { 'Upload Go coverage': 'coverage/go.out', 'Upload frontend coverage': 'frontend/coverage/lcov.info' }[step.name];
+    const expected = profile
+      ? "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' && !cancelled() && hashFiles('" + profile + "') != '' }}"
+      : contractUploadGate;
+    assert.equal(step.if, expected, step.name);
+  }
+});
+
+/** 解析 Windows 临时作业，断言触发、权限、真回归、退出与清理门禁，无网络及落盘副作用。 */
+test('Windows CI checks the actual checkout and rejects skipped or retained runs', () => {
+  const source = readFileSync(join(root, '.github/workflows/windows-dev.yml'), 'utf8');
+  const ci = yaml.load(source);
+  assert.deepEqual(ci.permissions, {contents:'read'});
+  assert.deepEqual(Object.keys(ci.on).sort(), ['pull_request', 'push', 'workflow_dispatch']);
+  assert.deepEqual(ci.on.push.branches, ['dev']);
+  assert.equal(ci.on.pull_request, null);
+  assert.equal(ci.concurrency['cancel-in-progress'], true);
+  const job = ci.jobs.windows;
+  assert.equal(job['runs-on'], 'windows-2022');
+  assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 60);
+  assert.equal(job.steps[0].with['persist-credentials'], false);
+  assert.doesNotMatch(source, /--retain|secrets\.|continue-on-error|upload-artifact|pull_request_target/);
+  assert.match(source, /git rev-parse HEAD/);
+  assert.match(source, /github\.event\.pull_request\.head\.sha/);
+  for (const phase of ['unit', 'regression', 'cleanup']) {
+    const step = job.steps.find(s => s.run?.includes(`scripts/windows_ci.py ${phase}`));
+    assert.ok(step, phase);
+    assert.equal(step.if, phase === 'cleanup' ? 'always()' : undefined);
+  }
+});
+
 test('all coverage uploads and badges use self-hosted Codecov', () => {
   assert.equal(workflow.env.CODECOV_UPLOAD_URL, 'https://codecov-upload.qiniu.io');
   const uploads = Object.values(workflow.jobs)
@@ -213,7 +253,7 @@ test('real contract regression coverage is validated archived and uploaded', () 
     assert.equal(upload.with.name, job);
     assert.equal(upload.with.disable_search, true);
     assert.equal(upload.with.fail_ci_if_error, true);
-    assert.ok(!upload.if || upload.if === 'success()', '不上传失败或取消用例的覆盖率充当成功证据');
+    assert.ok(upload.if === contractUploadGate, '不上传失败或取消用例的覆盖率充当成功证据');
     const artifact = workflow.jobs[job].steps.find(item => item.uses === 'actions/upload-artifact@v4');
     assert.equal(artifact.if, 'always()');
     assert.ok(artifact.with.path.includes(profile));
@@ -310,7 +350,7 @@ test('prompt configuration has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive prompt regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/prompt-config.out/);
@@ -336,7 +376,7 @@ test('guard management has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive guard regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/guard-management.out/);
@@ -362,7 +402,7 @@ test('policy configuration has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive policy regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/policy-config.out/);
@@ -388,7 +428,7 @@ test('access group configuration has real regression coverage and cleanup', () =
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive access group regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/access-group-config.out/);
@@ -414,7 +454,7 @@ test('vector configuration has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive vector regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/vector-config.out/);
@@ -440,7 +480,7 @@ test('tag configuration has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive tag regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/tag-catalog.out/);
@@ -466,7 +506,7 @@ test('metadata configuration has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive metadata regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/metadata-config.out/);
@@ -492,7 +532,7 @@ test('budget configuration has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive budget regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/budget-config.out/);
@@ -518,7 +558,7 @@ test('operations boundary has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive operations regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/operations-config.out/);
@@ -544,7 +584,7 @@ test('cache management has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive cache regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/cache-config.out/);
@@ -570,7 +610,7 @@ test('server OAuth boundary has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive server OAuth regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/server-oauth.out/);
@@ -596,7 +636,7 @@ test('server runtime boundary has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive server runtime regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/server-runtime.out/);
@@ -622,7 +662,7 @@ test('server submission boundary has real regression coverage and cleanup', () =
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive server submission regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/server-submission.out/);
@@ -648,7 +688,7 @@ test('plugin activation boundary has real regression coverage and cleanup', () =
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive plugin activation regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/plugin-activation.out/);
@@ -674,7 +714,7 @@ test('plugin filter boundary has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive plugin filter regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/plugin-filter.out/);
@@ -700,7 +740,7 @@ test('plugin registration boundary has real regression coverage and cleanup', ()
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive plugin registration regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/plugin-registration.out/);
@@ -726,7 +766,7 @@ test('skill resource boundary has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive skill resource regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/skill-boundary.out/);
@@ -752,7 +792,7 @@ test('SkillHub support has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive SkillHub support regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/skill-hub-support.out/);
@@ -778,7 +818,7 @@ test('legacy inference has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive legacy inference regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/legacy-inference.out/);
@@ -804,7 +844,7 @@ test('provider batch, file and websocket boundaries have real regression coverag
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive provider batch regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/provider-batch.out/);
@@ -830,7 +870,7 @@ test('medical alias has real regression coverage and cleanup', () => {
   assert.equal(upload.with.flags, 'backend');
   assert.ok(job.steps.indexOf(run) < job.steps.indexOf(check));
   assert.ok(job.steps.indexOf(check) < job.steps.indexOf(upload));
-  assert.ok(!upload.if || upload.if === 'success()');
+  assert.ok(upload.if === contractUploadGate);
   const artifact = step('supplier-contract', 'Archive medical alias regression evidence');
   assert.equal(artifact.if, 'always()');
   assert.match(artifact.with.path, /coverage\/medical-alias.out/);
