@@ -121,11 +121,37 @@ def wait_until(check, seconds, stop=None):
     raise Failure('timeout')
 
 
+def tool_failure(reason, tool, code, stderr, step='tool'):
+    """将短期工具名、退出码与内存中的 stderr 归为固定类别，返回 Failure；不保存命令行或原始错误。"""
+    failure = Failure(reason, tool)
+    failure.exit_code = code
+    failure.step = step
+    # 按具体原因优先匹配，避免只报告 initdb 最后的清理提示。数字 NTSTATUS 用于识别加载器失败。
+    patterns = (
+        (b'permission denied', 'permission_denied'), (b'access is denied', 'permission_denied'),
+        (b'no such file or directory', 'missing_file'), (b'cannot find the file', 'missing_file'),
+        (b'cannot find the path', 'missing_file'), (b'no space left', 'no_space'),
+        (b'administrator', 'admin_rejected'), (b'cannot be run as root', 'admin_rejected'),
+        (b'could not open password file', 'password_open'), (b'could not read password', 'password_read'),
+        (b'could not create restricted token', 'restricted_token'),
+        (b'could not start process', 'spawn_failed'), (b'could not execute', 'spawn_failed'),
+        (b'could not find a', 'missing_dependency'), (b'was not found', 'missing_dependency'),
+        (b'not the same version', 'version_mismatch'), (b'could not load library', 'library_load'),
+        (b'could not change permissions', 'permissions_change'), (b'could not create directory', 'mkdir_failed'),
+        (b'could not open file', 'open_failed'), (b'child process exited', 'child_exit'),
+        (b'invalid locale', 'invalid_locale'), (b'dubious ownership', 'git_ownership'),
+    )
+    text = (stderr or b'').lower()
+    failure.category = next((label for pattern, label in patterns if pattern in text),
+                            'unclassified' if text else 'empty_stderr')
+    return failure
+
+
 def run_tool(args, reason, timeout=60):
     """执行短期工具，传入参数和错误键；返回捕获的标准输出，失败时不回显敏感环境。"""
     result = subprocess.run(args, cwd=ROOT, env=child_env(), capture_output=True, timeout=timeout)
     if result.returncode:
-        raise Failure(reason, Path(args[0]).name)
+        raise tool_failure(reason, Path(args[0]).name, result.returncode, result.stderr)
     return result.stdout
 
 
@@ -137,7 +163,8 @@ def init_cluster(data, password):
     args = [PG / 'initdb.exe', '-D', data, '-U', 'xhub_init', '-A', 'scram-sha-256',
             '--locale=C', '-E', 'UTF8', '--pwfile=' + name]
     try:
-        with subprocess.Popen(args, env=child_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+        # 仅在内存中读取 initdb 错误并分类；不打印 stderr、管道名或数据目录。
+        with subprocess.Popen(args, env=child_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
             try:
                 deadline = time.monotonic() + 15
                 while proc.poll() is None and time.monotonic() < deadline:
@@ -152,9 +179,16 @@ def init_cluster(data, password):
                     win32file.WriteFile(pipe, password.encode() + b'\n')
                     break
                 else:
-                    raise Failure('database', 'initdb')
-                if proc.wait(timeout=80):
-                    raise Failure('database', 'initdb')
+                    # 在读取口令前退出与等待管道超时分开报告。后者先结束本次子进程，再读取管道。
+                    step = 'initdb_before_password'
+                    if proc.poll() is None:
+                        step = 'initdb_pipe_timeout'
+                        proc.terminate()
+                    _, stderr = proc.communicate(timeout=5)
+                    raise tool_failure('database', 'initdb', proc.returncode, stderr, step)
+                _, stderr = proc.communicate(timeout=80)
+                if proc.returncode:
+                    raise tool_failure('database', 'initdb', proc.returncode, stderr, 'initdb_after_password')
             finally:
                 if proc.poll() is None:
                     proc.terminate()

@@ -1,0 +1,94 @@
+name: Windows development
+
+on:
+  pull_request:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      verify_failure:
+        description: 'Intentionally fail this manual run after the tests'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# 手动负例与 PR、推送分组隔离，避免负例取消真实检查。
+concurrency:
+  group: windows-dev-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.verify_failure || false }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows lifecycle and login
+    runs-on: windows-2022
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record checkout and event
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          "### Windows lifecycle and login`n- Event: $env:EVENT`n- Head: $env:HEAD_SHA`n- Checkout: $actual`n- Run: $env:RUN_URL" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.14'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/.nvmrc
+      - name: Prepare isolated Windows tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $localRoot = Join-Path $PWD '.workbuddy/local'
+          if (Test-Path $localRoot) { throw 'Expected an empty runner' }
+          # 沿用 A1 的路径与 git check-ignore 预检；只修改本次临时检出的本地排除清单。
+          Add-Content -LiteralPath .git/info/exclude -Value "`n/.workbuddy/local/" -Encoding utf8
+          $nodeBin = Join-Path $localRoot 'js/node_modules/node-win-x64/bin'
+          New-Item -ItemType Directory -Path $nodeBin -Force | Out-Null
+          Copy-Item -LiteralPath (Get-Command node.exe).Source -Destination $nodeBin
+          $goRoot = go env GOROOT
+          if ($LASTEXITCODE -ne 0) { throw 'Missing Go installation' }
+          New-Item -ItemType Junction -Path (Join-Path $localRoot 'go') -Target $goRoot | Out-Null
+          python -m pip install --disable-pip-version-check -r scripts/windows-dev-requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Python dependencies failed' }
+          npm install --prefix .workbuddy/local/pg --no-save --no-audit --no-fund '@embedded-postgres/windows-x64@16.16.0-beta.19'
+          if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL installation failed' }
+          go mod download
+      - name: Prepare browser and frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-fund --no-audit
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend installation failed' }
+          node node_modules/playwright/cli.js install chromium
+      - name: Check workflow contracts
+        run: node --test scripts/test_quality_workflow.cjs
+      - name: Test CI evidence validation
+        run: python -B scripts/test_windows_ci.py
+      - name: Run Windows unit tests
+        run: python -B scripts/windows_ci.py unit
+      - name: Run real database, gateway and browser regression
+        timeout-minutes: 30
+        run: python -B scripts/windows_ci.py regression
+      - name: Verify temporary instance cleanup
+        if: always()
+        run: python -B scripts/windows_ci.py cleanup
+      - name: Verify failure propagation on manual request
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_failure
+        run: throw 'Intentional negative check; not a passing verification'

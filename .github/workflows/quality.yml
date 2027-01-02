@@ -79,7 +79,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('coverage/go.out') != '' }}
         run: go tool cover -func=coverage/go.out | tail -1
       - name: Upload Go coverage
-        if: ${{ !cancelled() && hashFiles('coverage/go.out') != '' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' && !cancelled() && hashFiles('coverage/go.out') != '' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/go.out
@@ -137,7 +137,7 @@ jobs:
           path: frontend/eslint-report.json
           if-no-files-found: error
       - name: Upload frontend coverage
-        if: ${{ !cancelled() && hashFiles('frontend/coverage/lcov.info') != '' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' && !cancelled() && hashFiles('frontend/coverage/lcov.info') != '' }}
         uses: codecov/codecov-action@v5
         with:
           files: frontend/coverage/lcov.info
@@ -221,6 +221,7 @@ jobs:
           test -s coverage/supplier-contract.out
           go tool cover -func=coverage/supplier-contract.out | tail -1
       - name: Upload regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/supplier-contract.out,coverage/search-config.out
@@ -251,6 +252,7 @@ jobs:
           test -s coverage/skill-boundary.out
           go tool cover -func=coverage/skill-boundary.out | tail -1
       - name: Upload skill resource regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/skill-boundary.out
@@ -281,6 +283,7 @@ jobs:
           test -s coverage/plugin-registration.out
           go tool cover -func=coverage/plugin-registration.out | tail -1
       - name: Upload plugin registration regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/plugin-registration.out
@@ -311,6 +314,7 @@ jobs:
           test -s coverage/plugin-filter.out
           go tool cover -func=coverage/plugin-filter.out | tail -1
       - name: Upload plugin filter regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/plugin-filter.out
@@ -341,6 +345,7 @@ jobs:
           test -s coverage/plugin-activation.out
           go tool cover -func=coverage/plugin-activation.out | tail -1
       - name: Upload plugin activation regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/plugin-activation.out
@@ -371,6 +376,7 @@ jobs:
           test -s coverage/server-submission.out
           go tool cover -func=coverage/server-submission.out | tail -1
       - name: Upload server submission regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/server-submission.out
@@ -401,6 +407,7 @@ jobs:
           test -s coverage/server-runtime.out
           go tool cover -func=coverage/server-runtime.out | tail -1
       - name: Upload server runtime regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/server-runtime.out
@@ -431,6 +438,7 @@ jobs:
           test -s coverage/prompt-config.out
           go tool cover -func=coverage/prompt-config.out | tail -1
       - name: Upload prompt regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/prompt-config.out
@@ -461,6 +469,7 @@ jobs:
           test -s coverage/policy-config.out
           go tool cover -func=coverage/policy-config.out | tail -1
       - name: Upload policy regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/policy-config.out
@@ -491,6 +500,7 @@ jobs:
           test -s coverage/access-group-config.out
           go tool cover -func=coverage/access-group-config.out | tail -1
       - name: Upload access group regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/access-group-config.out
@@ -521,6 +531,7 @@ jobs:
           test -s coverage/vector-config.out
           go tool cover -func=coverage/vector-config.out | tail -1
       - name: Upload vector regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/vector-config.out
@@ -551,6 +562,7 @@ jobs:
           test -s coverage/tag-catalog.out
           go tool cover -func=coverage/tag-catalog.out | tail -1
       - name: Upload tag regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/tag-catalog.out
@@ -581,6 +593,7 @@ jobs:
           test -s coverage/metadata-config.out
           go tool cover -func=coverage/metadata-config.out | tail -1
       - name: Upload metadata regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/metadata-config.out
@@ -611,6 +624,7 @@ jobs:
           test -s coverage/budget-config.out
           go tool cover -func=coverage/budget-config.out | tail -1
       - name: Upload budget regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/budget-config.out
@@ -641,6 +655,7 @@ jobs:
           test -s coverage/operations-config.out
           go tool cover -func=coverage/operations-config.out | tail -1
       - name: Upload operations regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/operations-config.out
@@ -670,6 +685,7 @@ jobs:
           test -s coverage/cache-config.out
           go tool cover -func=coverage/cache-config.out | tail -1
       - name: Upload cache regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/cache-config.out
@@ -700,6 +716,7 @@ jobs:
           test -s coverage/server-oauth.out
           go tool cover -func=coverage/server-oauth.out | tail -1
       - name: Upload server OAuth regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/server-oauth.out
@@ -730,6 +747,7 @@ jobs:
           test -s coverage/guard-management.out
           go tool cover -func=coverage/guard-management.out | tail -1
       - name: Upload guard regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/guard-management.out
@@ -760,6 +778,7 @@ jobs:
           test -s coverage/skill-hub-support.out
           go tool cover -func=coverage/skill-hub-support.out | tail -1
       - name: Upload SkillHub support regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/skill-hub-support.out
@@ -790,6 +809,7 @@ jobs:
           test -s coverage/legacy-inference.out
           go tool cover -func=coverage/legacy-inference.out | tail -1
       - name: Upload legacy inference regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/legacy-inference.out
@@ -820,6 +840,7 @@ jobs:
           test -s coverage/provider-batch.out
           go tool cover -func=coverage/provider-batch.out | tail -1
       - name: Upload provider batch regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/provider-batch.out
@@ -850,6 +871,7 @@ jobs:
           test -s coverage/medical-alias.out
           go tool cover -func=coverage/medical-alias.out | tail -1
       - name: Upload medical alias regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/medical-alias.out
@@ -910,6 +932,7 @@ jobs:
           test -s coverage/user-contract.out
           go tool cover -func=coverage/user-contract.out | tail -1
       - name: Upload regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/user-contract.out
@@ -968,6 +991,7 @@ jobs:
           test -s coverage/key-contract.out
           go tool cover -func=coverage/key-contract.out | tail -1
       - name: Upload regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/key-contract.out
@@ -1026,6 +1050,7 @@ jobs:
           test -s coverage/model-contract.out
           go tool cover -func=coverage/model-contract.out | tail -1
       - name: Upload regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/model-contract.out
@@ -1089,6 +1114,7 @@ jobs:
           test -s coverage/usage-contract.out
           go tool cover -func=coverage/usage-contract.out | tail -1
       - name: Upload regression coverage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.XHUB_ENABLE_CODECOV == 'true' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage/usage-contract.out

@@ -31,4 +31,6 @@
 
 2027-01-02 · 决策人：项目负责人（adam-qin） · 原文：“接受 A1、A2，继续”。先完成 A1，再实施 A2；接受方案不表示已授权远端设置变更、合并或发布。
 
-关联实施单：`恢复 GitHub Actions 检查并验证 Windows 开发流程`。
+本提案：[Proposal #6](https://github.com/adam-qin/xhub/issues/6)；关联实施单：[Issue #7](https://github.com/adam-qin/xhub/issues/7)。
+
+2027-01-02 · 项目负责人选择“并行推进 A2”：依托 A1 分支先建独立草稿 PR，本地并行开发；A1 默认回归与自动清理仍为合并前必验项。涉及自动外传时先停，不改远端权限、不合并。

@@ -9,6 +9,59 @@ import tempfile
 import unittest
 
 import windows_dev as dev
+from windows_ci import CASES, FIELDS, diagnostic_line
+
+
+def diagnose(case, exc):
+    """从指定回归用例的异常链生成最多三条白名单记录；只读项目栈帧位置和固定错误属性，不读取局部变量。"""
+    notes = []
+    if case not in CASES:
+        return notes
+    for _ in range(3):
+        if exc is None:
+            break
+        kind = type(exc).__name__
+        note = dict(case=case, stage='unknown', line=0, kind=kind if kind in FIELDS['kind'] else 'other')
+        tb = exc.__traceback__
+        while tb:
+            code = tb.tb_frame.f_code
+            if code.co_filename in (__file__, dev.__file__) and code.co_name in FIELDS['stage']:
+                note.update(stage=code.co_name, line=tb.tb_lineno)
+            elif code.co_name == 'cleanup' and Path(code.co_filename).name == 'tempfile.py':
+                note.update(stage='cleanup', line=tb.tb_lineno)
+            tb = tb.tb_next
+        if isinstance(exc, dev.Failure):
+            for field, value in zip(('reason', 'tool'), exc.args):
+                if value in FIELDS[field]:
+                    note[field] = value
+            for field in ('step', 'category'):
+                value = getattr(exc, field, None)
+                if value in FIELDS[field]:
+                    note[field] = value
+        for attr, field in (('winerror', 'winerror'), ('errno', 'errno'), ('returncode', 'exit'), ('exit_code', 'exit')):
+            value = getattr(exc, attr, None)
+            if type(value) is int and -(2**31) <= value < 2**32:
+                note[field] = value
+        if diagnostic_line(note):
+            notes.append(note)
+        # assertRaisesRegex 可能把真正的数据库异常包装成断言失败，保留其上下文但不读取消息。
+        exc = exc.__cause__ or exc.__context__
+    return notes
+
+
+class DiagnosticResult(unittest.TextTestResult):
+    """保留 unittest 的失败和错误判定，只替换失败文本；每个结果对象独立保存脱敏记录。"""
+
+    def __init__(self, *args, **kwargs):
+        """接收标准运行器参数并初始化本次诊断列表，不写文件。"""
+        super().__init__(*args, **kwargs)
+        self.diagnostics = []
+
+    def _exc_info_to_string(self, err, test):
+        """将 unittest 异常三元组和测试对象转换为安全摘要；不向终端输出原始回溯。"""
+        notes = diagnose(test.id().split('.')[-1], err[1])
+        self.diagnostics.extend(notes)
+        return '\n'.join(diagnostic_line(note) for note in notes) or 'unclassified regression failure'
 
 PORTS = (55445, 4402, 3402)
 RETAINED = []
@@ -156,8 +209,8 @@ class WindowsRegression(unittest.TestCase):
 if __name__ == '__main__':
     # 记录可分享的测试计数，不保存子进程输出、异常正文或连接信息。
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(WindowsRegression)
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
-    report = dict(tests=result.testsRun, failures=len(result.failures), errors=len(result.errors),
+    result = unittest.TextTestRunner(verbosity=2, resultclass=DiagnosticResult).run(suite)
+    report = dict(diagnostics=result.diagnostics, tests=result.testsRun, failures=len(result.failures), errors=len(result.errors),
                   skipped=len(result.skipped), success=result.wasSuccessful() and not RETAINED,
                   functional_success=result.wasSuccessful(), retained=RETAINED,
                   cleanup='not_verified' if RETAINED or not result.wasSuccessful() else 'passed')
