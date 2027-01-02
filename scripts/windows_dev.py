@@ -1,5 +1,8 @@
 """Windows 本地开发监督器。由 windows-dev.ps1 启动，所有服务仅在本进程生命周期内运行。"""
+import _winapi
 import contextlib
+import logging.handlers
+import shutil
 import getpass
 import hashlib
 import http.client
@@ -49,6 +52,17 @@ MESSAGES = {
     'failed': ('服务异常退出', 'Service exited unexpectedly'),
     'ignore': ('本地目录未被 Git 排除', 'Local directory is not ignored by Git'),
     'degraded': ('服务未通过健康检查', 'Health check failed'),
+    'invalid': ('操作、语言或后台参数不正确', 'Invalid action, locale or background option'),
+    'foreground': ('请先以前台 start 完成管理员初始化', 'Run start in the foreground to initialize the administrator first'),
+    'locked': ('其他启停操作正在执行', 'Another lifecycle operation is in progress'),
+    'stale': ('发现过期进程记录，交由 PostgreSQL 核对恢复', 'Stale process record; PostgreSQL will check recovery'),
+    'preflight': ('工具、数据目录和端口检查通过', 'Tool, data directory and port checks passed'),
+    'detail': ('{service}：{state}，端口 {port}，PID {pid}，运行 {seconds} 秒',
+               '{service}: {state}, port {port}, PID {pid}, uptime {seconds}s'),
+    'gateway': ('网关', 'Gateway'),
+    'ui': ('控制台', 'Console'),
+    'pg': ('数据库', 'Database'),
+    'badlog': ('本地日志不可用', 'Local logging unavailable'),
 }
 
 
@@ -65,7 +79,8 @@ def require_file(path):
 def fresh(root):
     """判断实例是否全新；只接受空目录或带有标记的本机 PG16 目录，拒绝重定向路径。"""
     data = root / 'pgdata'
-    for path in (root, data, data / 'PG_VERSION', data / 'global', data / 'global/pg_control', root / 'instance.bin'):
+    for path in (root, data, data / 'PG_VERSION', data / 'global', data / 'global/pg_control', root / 'instance.bin',
+                 data / 'postmaster.pid', root / 'admin.initialized', root / 'gateway.yaml', root / 'logs'):
         if path.is_symlink() or path.is_junction():
             raise Failure('foreign')
     if not root.exists() or not any(root.iterdir()):
@@ -216,10 +231,9 @@ def database(root, port, stop):
     with (data / 'global/pg_control').open('rb') as control:
         identity = control.read(8)
     if not new:
-        try:
-            password = win32crypt.CryptUnprotectData(marker.read_bytes(), entropy + identity, None, None, 1)[1].decode()
-        except (ValueError, pywintypes.error):
-            raise Failure('foreign') from None
+        password = instance_password(root)
+        if stale_pid(root):
+            record(root, 'pg', 'stale')
     args = [PG / 'postgres.exe', '-D', data, '-h', HOST, '-p', str(port)]
     with service(args, child_env(), root) as pg:
         try:
@@ -244,7 +258,7 @@ def database(root, port, stop):
             with connect(port, password) as db:
                 if db.execute('SELECT current_database(), current_user').fetchone() != ('xhub_dev', 'xhub_app'):
                     raise Failure('foreign')
-            yield password
+            yield password, pg
         finally:
             pidfile = data / 'postmaster.pid'
             if pg.is_running() and pidfile.exists() and pidfile.read_text(encoding='utf8').splitlines()[0] == str(pg.pid):
@@ -261,44 +275,162 @@ def admin_password(lang):
     return value
 
 
+def mirror(source, target):
+    """仅将源码或静态目录单向同步到本轮临时副本，跳过未变文件，拒绝跟随链接或反向写入源目录。"""
+    if source.is_symlink() or source.is_junction() or target.is_symlink() or target.is_junction():
+        raise Failure('foreign')
+    target.mkdir(exist_ok=True)
+    for item in source.iterdir():
+        dest = target / item.name
+        if item.is_symlink() or item.is_junction() or dest.is_symlink() or dest.is_junction():
+            raise Failure('foreign')
+        if item.is_dir():
+            mirror(item, dest)
+        elif not dest.exists() or item.stat().st_mtime_ns != dest.stat().st_mtime_ns or item.stat().st_size != dest.stat().st_size:
+            shutil.copy2(item, dest)
+    for dest in target.iterdir():
+        if not (source / dest.name).exists():
+            if dest.is_symlink() or dest.is_junction():
+                raise Failure('foreign')
+            if dest.is_dir():
+                shutil.rmtree(dest)
+            else:
+                dest.unlink()
+
+
 @contextlib.contextmanager
-def next_types():
-    """启动前保存类型入口；仅当 Next 自动替换类型路径时还原，不覆盖其他开发者编辑。"""
-    import re
-    file = UI / 'next-env.d.ts'
-    original = file.read_bytes()
-    expected = re.sub(rb'"\./\.next[^"\r\n]*/types/(routes|root-params)\.d\.ts"',
-                      rb'"./.next/dev/types/\1.d.ts"', original)
+def workspace(root):
+    """为受锁保护的实例返回独占构建缓存；退出解除依赖连接，保留可复用产物，绝不清空未知目录。"""
+    cache = root / 'build'
+    ui = cache / 'frontend'
+    marker = cache / '.xhub-build'
+    for path in (cache, marker, ui, ui / '.next', ui / 'next-env.d.ts', cache / 'gateway.exe'):
+        if path.is_symlink() or path.is_junction():
+            raise Failure('foreign')
+    identity = hashlib.sha256(str(root).lower().encode()).hexdigest()
+    if not cache.exists():
+        cache.mkdir()
+        with marker.open('x', encoding='ascii') as output:
+            output.write(identity)
+    elif not marker.is_file() or marker.read_text(encoding='ascii') != identity:
+        raise Failure('foreign')
+    with contextlib.ExitStack() as links:
+        ui.mkdir(exist_ok=True)
+        # Next 会重写类型入口和 tsconfig。复制配置而非硬链接，避免测试与日常开发互相覆盖。
+        for name in ('next.config.mjs', 'tsconfig.json', 'package.json', 'postcss.config.js', '.env.development'):
+            shutil.copyfile(UI / name, ui / name)
+        # Next 路由发现需要真实目录。只复制可编译的源与静态资源，不复制 .env.local 和缓存。
+        for name in ('src', 'public'):
+            mirror(UI / name, ui / name)
+        for source in (UI / 'node_modules', ROOT / 'docs', ROOT / 'contracts'):
+            target = (ui if source.parent == UI else ui.parent) / source.name
+            # 崩溃后可能遗留上轮连接。仅复用指向同一源目录的连接，拒绝覆盖普通目录。
+            if target.is_junction():
+                if not target.samefile(source):
+                    raise Failure('foreign')
+            elif target.exists() or target.is_symlink():
+                raise Failure('foreign')
+            else:
+                _winapi.CreateJunction(str(source), str(target))
+            links.callback(os.rmdir, target)
+        yield ui
+
+
+def record(root, component, event, limit=262144):
+    """监督器按组件写入固定事件和时间，每份最多 limit 字节，保留三份历史；拒绝任意文本或路径。"""
+    if component not in ('pg', 'gateway', 'ui', 'supervisor') or event not in MESSAGES:
+        raise ValueError('event')
+    folder = root / 'logs'
+    path = folder / (component + '.log')
+    if any(p.is_symlink() or p.is_junction() for p in (folder, path, *(path.with_suffix(f'.log.{i}') for i in range(1, 4)))):
+        raise Failure('foreign')
     try:
-        yield
-    finally:
-        if file.exists():
-            current = file.read_bytes()
-            if current != original and current.replace(b'\r\n', b'\n') == expected.replace(b'\r\n', b'\n'):
-                file.write_bytes(original)
+        folder.mkdir(exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(path, maxBytes=limit, backupCount=3, encoding='utf8')
+        with contextlib.closing(handler):
+            handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+            handler.handle(logging.LogRecord(component, logging.INFO, '', 0, event, (), None))
+    except OSError:
+        raise Failure('badlog') from None
+
+
+def options(args):
+    """解析 PowerShell 传来的操作、语言和后台开关，返回规范三元组，非法组合不进入启停流程。"""
+    if len(args) not in (2, 3) or args[0] not in ('start', 'restart', 'prepare', 'status', 'stop', 'doctor'):
+        raise Failure('invalid')
+    if args[1].lower() not in ('zh-cn', 'en') or (len(args) == 3 and (
+            args[2] != '--background' or args[0] not in ('start', 'restart'))):
+        raise Failure('invalid')
+    return args[0], int(args[1].lower() == 'en'), len(args) == 3
+
+
+def dependencies(root, prepare=False):
+    """供启动和只读诊断核验工具、版本、忽略规则和目录；返回是否新实例，失败时不创建数据。"""
+    for name in ('postgres', 'initdb', 'pg_ctl'):
+        require_file(PG / (name + '.exe'))
+    if b' 16.' not in run_tool([PG / 'postgres.exe', '--version'], 'dependency'):
+        raise Failure('dependency', 'PostgreSQL 16')
+    run_tool(['git', 'check-ignore', '-q', str(root / 'instance.bin')], 'ignore')
+    if not prepare:
+        for path in (GO, NODE, UI / 'node_modules/next/dist/bin/next', UI / '.nvmrc', UI / 'next.config.mjs'):
+            require_file(path)
+        if run_tool([NODE, '-v'], 'dependency').decode().strip() != 'v' + (UI / '.nvmrc').read_text().strip():
+            raise Failure('dependency', 'Node.js')
+    new = fresh(root)
+    if not new:
+        instance_password(root)
+    return new
+
+
+def instance_password(root):
+    """仅在已核验的 PG16 目录读取路径绑定的应用凭据；不返回或记录任何底层异常。"""
+    try:
+        with (root / 'pgdata/global/pg_control').open('rb') as control:
+            identity = control.read(8)
+        if len(identity) != 8:
+            raise Failure('foreign')
+        entropy = str(root).lower().encode() + identity
+        return win32crypt.CryptUnprotectData((root / 'instance.bin').read_bytes(), entropy, None, None, 1)[1].decode()
+    except (OSError, ValueError, pywintypes.error):
+        raise Failure('foreign') from None
+
+
+def stale_pid(root):
+    """仅在实例锁空闲时检查 PID；存在活进程或无法判定则拒绝启动，陈旧记录留给 PostgreSQL。"""
+    path = root / 'pgdata/postmaster.pid'
+    if not path.exists():
+        return False
+    try:
+        pid = abs(int(path.read_text(encoding='utf8').splitlines()[0]))
+    except (OSError, IndexError, ValueError):
+        raise Failure('foreign') from None
+    if not pid or psutil.pid_exists(pid):
+        raise Failure('foreign')
+    return True
 
 
 def launch(root, ports, stop, ready, prepare, lang, prompt=admin_password):
     """执行预检、建库、启停。由主入口传入实例目录、端口、事件及语言；测试可注入一次性口令提供器。"""
     pgport, api, web = ports
     check_ports([pgport] if prepare else ports)
-    for name in ('postgres', 'initdb', 'pg_ctl'):
-        require_file(PG / (name + '.exe'))
-    if b' 16.' not in run_tool([PG / 'postgres.exe', '--version'], 'dependency'):
-        raise Failure('dependency', 'PostgreSQL 16')
-    run_tool(['git', 'check-ignore', '-q', str(root / 'instance.bin')], 'ignore')
-    fresh(root)
-    binary = LOCAL / 'gateway.exe'
-    next_cli = UI / 'node_modules/next/dist/bin/next'
-    if not prepare:
-        for path in [GO, NODE, next_cli]:
-            require_file(path)
-        if run_tool([NODE, '-v'], 'dependency').decode().strip() != 'v' + (UI / '.nvmrc').read_text().strip():
-            raise Failure('dependency', 'Node.js')
-        run_tool([GO, 'build', '-mod=readonly', '-o', binary, './cmd/gateway'], 'build', 300)
-    with database(root, pgport, stop) as password:
+    dependencies(root, prepare)
+    with database(root, pgport, stop) as (password, pg):
+        record(root, 'pg', 'ready')
         if prepare:
             return
+        with workspace(root) as work:
+            serve(root, ports, stop, ready, lang, prompt, password, work, pg)
+
+
+def serve(root, ports, stop, ready, lang, prompt, password, work, database_process):
+    """在 launch 的数据库上下文内构建并运行网关和 UI；使用本次工作目录及调用方事件，失败逆序回收。"""
+    pgport, api, web = ports
+    binary = work.parent / 'gateway.exe'
+    next_cli = UI / 'node_modules/next/dist/bin/next'
+    record(root, 'gateway', 'starting')
+    run_tool([GO, 'build', '-mod=readonly', '-o', binary, './cmd/gateway'], 'build', 300)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(record, root, 'gateway', 'stopped')
         bootstrap = root / 'admin.initialized'
         env = child_env()
         # 登录页优先使用网关报告的公开地址；必须指向本实例同源入口而非默认 4000。
@@ -326,55 +458,207 @@ def launch(root, ports, stop, ready, prepare, lang, prompt=admin_password):
                         raise Failure('database', 'admin')
                 bootstrap.touch(exist_ok=False)
             ui_env = dict(child_env(), NEXT_TELEMETRY_DISABLED='1', NEXT_PUBLIC_BASE_URL='/gw', XHUB_GATEWAY_ORIGIN=f'http://{HOST}:{api}')
-            with next_types(), service([NODE, next_cli, 'dev', '-H', HOST, '-p', str(web)], ui_env, UI) as ui:
-                wait_until(lambda: owns_port(ui, web) and healthy(web, '/'), 120, stop)
+            record(root, 'gateway', 'ready')
+            record(root, 'ui', 'starting')
+            cleanup.callback(record, root, 'ui', 'stopped')
+            # 用系统目录通知驱动单向同步，避免空闲时每秒遍历整棵源码树。
+            watches = {}
+            for name in ('src', 'public'):
+                handle = win32file.FindFirstChangeNotification(str(UI / name), True, 0x01 | 0x02 | 0x08 | 0x10)
+                cleanup.callback(win32file.FindCloseChangeNotification, handle)
+                watches[name] = handle
+                mirror(UI / name, work / name)
+            with service([NODE, next_cli, 'dev', '--webpack', '-H', HOST, '-p', str(web)], ui_env, work) as ui:
+                wait_until(lambda: owns_port(ui, web) and healthy(web, '/login') and
+                           healthy(web, '/gw/health/readiness'), 180, stop)
+                record(root, 'ui', 'ready')
                 events.SetEvent(ready)
                 print(MESSAGES['ready'][lang], f'http://{HOST}:{web}/login', EMAIL, flush=True)
                 try:
                     while events.WaitForSingleObject(stop, 1000) != 0:
-                        if not gw.is_running() or not ui.is_running():
+                        if not gw.is_running() or not ui.is_running() or not database_process.is_running():
                             raise Failure('failed')
+                        for name, handle in watches.items():
+                            if events.WaitForSingleObject(handle, 0) == 0:
+                                win32file.FindNextChangeNotification(handle)
+                                try:
+                                    mirror(UI / name, work / name)
+                                except FileNotFoundError:
+                                    # 编辑器原子替换文件时下一次通知会同步最终版本。
+                                    continue
                 finally:
                     events.ResetEvent(ready)
 
 
-def control(action, lang, root=LOCAL / 'dev', ports=(55439, 4000, 3000), prompt=admin_password):
-    """按工作区建立互斥锁和事件，返回状态键；停止仅通知当前监督器，不读取 PID 列表杀进程。"""
-    name = 'Local\\XHub-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:24]
-    mutex = events.CreateMutex(None, False, name)
-    active = events.WaitForSingleObject(mutex, 0) == 258
+DEFAULT_PORTS = (55439, 4000, 3000)
+
+
+def inspect_services(root, ports, lang, verbose=False):
+    """只读核对服务监听者、实例路径、进程启动时间和业务健康；可输出逐项状态，任一异常返回 False。"""
+    pgport, api, web = ports
+    listeners = {c.laddr.port: c.pid for c in psutil.net_connections('tcp4')
+                 if c.status == psutil.CONN_LISTEN and c.laddr.ip == HOST and c.laddr.port in ports}
+    results = []
+    for key, port in zip(('pg', 'gateway', 'ui'), ports):
+        pid = listeners.get(port)
+        seconds, ok = 0, False
+        try:
+            if pid:
+                proc = psutil.Process(pid)
+                seconds = max(0, int(time.time() - proc.create_time()))
+                exe = Path(proc.exe())
+                if key == 'pg':
+                    lines = (root / 'pgdata/postmaster.pid').read_text(encoding='utf8').splitlines()
+                    ok = (exe == PG / 'postgres.exe' and int(lines[0]) == pid and
+                          Path(lines[1]) == root / 'pgdata' and abs(int(lines[2]) - proc.create_time()) < 10)
+                    if ok:
+                        with connect(pgport, instance_password(root)) as db:
+                            ok = db.execute('SELECT current_database(),current_user,pg_is_in_recovery()').fetchone() == (
+                                'xhub_dev', 'xhub_app', False)
+                elif key == 'gateway':
+                    ok = (exe.name == 'gateway.exe' and (exe.is_relative_to(root) or exe == LOCAL / 'gateway.exe')
+                          and healthy(api, '/health/liveness') and healthy(api, '/health/readiness'))
+                else:
+                    ok = exe == NODE and healthy(web, '/login') and healthy(web, '/gw/health/readiness')
+                ok = ok and proc.is_running()
+        except (OSError, ValueError, IndexError, psutil.Error, psycopg.Error, Failure):
+            ok = False
+        results.append(ok)
+        if verbose:
+            print(MESSAGES['detail'][lang].format(service=MESSAGES[key][lang], port=port, pid=pid or '-',
+                  seconds=seconds, state=MESSAGES['ready' if ok else 'degraded'][lang]))
+    return all(results)
+
+
+def background_start(root, ports, lang, ready, stop):
+    """派生不绑定发起终端的监督器，等待其就绪事件或退出；失败只通知本实例释放资源。"""
+    if root.parent != LOCAL or not (root / 'admin.initialized').is_file():
+        raise Failure('foreground')
+    args = [sys.executable, '-B', Path(__file__).resolve(), '--worker', str(lang), root.name, *map(str, ports)]
+    # 子进程独立创建自己的 Job；不继承终端管道、口令或调用方的环境覆盖项。
+    child = subprocess.Popen(args, cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True,
+                             creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
     try:
-        if not active and action in ('stop', 'status'):
-            return 'stopped'
-        stop = events.CreateEvent(None, True, False, name + '-stop')
-        ready = events.CreateEvent(None, True, False, name + '-ready')
-        if active:
-            if action == 'stop':
-                events.SetEvent(stop)
-                if events.WaitForSingleObject(mutex, 60000) == 258:
-                    raise Failure('timeout')
-                events.ReleaseMutex(mutex)
-                return 'stopped'
-            if events.WaitForSingleObject(ready, 0) != 0:
-                return 'starting'
-            if not healthy(ports[1], '/health/readiness') or not healthy(ports[2], '/'):
-                raise Failure('degraded')
-            return 'ready'
-        events.ResetEvent(stop)
-        events.ResetEvent(ready)
-        print(MESSAGES['starting'][lang], flush=True)
-        launch(root, ports, stop, ready, action == 'prepare', lang, prompt)
-        return 'prepared' if action == 'prepare' else 'stopped'
-    finally:
+        def started():
+            """等待阶段只接受仍在运行的本轮监督器；崩溃立即返回失败而非等待超时。"""
+            if child.poll() is not None:
+                raise Failure('failed')
+            return events.WaitForSingleObject(ready, 0) == 0
+        wait_until(started, 720)
+        if not inspect_services(root, ports, lang):
+            raise Failure('degraded')
+        return 'ready'
+    except BaseException:
+        events.SetEvent(stop)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=60)
+        raise
+
+
+def control(action, lang, root=LOCAL / 'dev', ports=DEFAULT_PORTS, prompt=admin_password,
+            background=False, verbose=False, worker=False):
+    """按目录串行化启停；命令锁覆盖重启交接，生命周期锁由实际监督器持有。诊断不写文件，返回状态键或 Failure。"""
+    if action not in ('start', 'status', 'stop', 'doctor', 'restart', 'prepare'):
+        raise Failure('invalid')
+    name = 'Local\\XHub-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:24]
+    readonly = action in ('status', 'doctor')
+    with contextlib.ExitStack() as handles, contextlib.ExitStack() as command:
+        if not readonly and not worker:
+            gate = events.CreateMutex(None, False, name + '-command')
+            command.callback(gate.Close)
+            if events.WaitForSingleObject(gate, 0) == events.WAIT_TIMEOUT:
+                raise Failure('locked')
+            command.callback(events.ReleaseMutex, gate)
+        mutex = events.CreateMutex(None, False, name)
+        handles.callback(mutex.Close)
+        active = events.WaitForSingleObject(mutex, 0) == events.WAIT_TIMEOUT
         if not active:
             events.ReleaseMutex(mutex)
-        mutex.Close()
+        stop = events.CreateEvent(None, True, False, name + '-stop')
+        ready = events.CreateEvent(None, True, False, name + '-ready')
+        handles.callback(stop.Close)
+        handles.callback(ready.Close)
+        if action == 'doctor' or action == 'restart' or background:
+            new = dependencies(root) if action == 'doctor' else fresh(root)
+            if action != 'doctor' and (new or not (root / 'admin.initialized').is_file()):
+                raise Failure('foreground')
+            if action == 'restart' or background:
+                dependencies(root)
+            if not active and action == 'doctor':
+                check_ports(ports)
+                if stale_pid(root):
+                    print(MESSAGES['stale'][lang])
+                print(MESSAGES['preflight'][lang])
+        if active and action in ('stop', 'restart'):
+            events.SetEvent(stop)
+            if events.WaitForSingleObject(mutex, 90000) == events.WAIT_TIMEOUT:
+                raise Failure('timeout')
+            events.ReleaseMutex(mutex)
+            wait_until(lambda: ports_free(ports), 15)
+            active = False
+        if active:
+            if events.WaitForSingleObject(ready, 0) != 0:
+                return 'starting'
+            if not inspect_services(root, ports, lang, verbose):
+                raise Failure('degraded')
+            if action == 'doctor':
+                print(MESSAGES['preflight'][lang])
+            return 'ready'
+        if readonly or action == 'stop':
+            return 'stopped'
+        if not worker:
+            events.ResetEvent(stop)
+            events.ResetEvent(ready)
+        if background:
+            check_ports(ports)
+            return background_start(root, ports, lang, ready, stop)
+        if events.WaitForSingleObject(mutex, 0) == events.WAIT_TIMEOUT:
+            raise Failure('locked')
+        handles.callback(events.ReleaseMutex, mutex)
+        command.close()
+        print(MESSAGES['starting'][lang], flush=True)
+        try:
+            launch(root, ports, stop, ready, action == 'prepare', lang, prompt)
+        except Failure as exc:
+            if (root / 'logs').is_dir() and exc.args[0] in MESSAGES:
+                with contextlib.suppress(Failure):
+                    record(root, 'supervisor', exc.args[0])
+            raise
+        return 'prepared' if action == 'prepare' else 'stopped'
+
+
+def ports_free(ports):
+    """停止后检查端口是否已释放；仅重试占用，不尝试结束任何外部进程。"""
+    try:
+        check_ports(ports)
+        return True
+    except Failure:
+        return False
+
+
+def worker_entry(args):
+    """内部后台入口仅允许项目本地、已引导的单层实例目录与三个独立回环端口，不接收凭据。"""
+    if len(args) != 6 or Path(args[2]).name != args[2] or args[2] in ('', '.', '..'):
+        raise Failure('invalid')
+    root = LOCAL / args[2]
+    ports = tuple(map(int, args[3:]))
+    if len(set(ports)) != 3 or not all(1024 <= port <= 65535 for port in ports):
+        raise Failure('invalid')
+    if fresh(root) or not (root / 'admin.initialized').is_file():
+        raise Failure('foreground')
+    return control('start', int(args[1]), root, ports, worker=True)
 
 
 if __name__ == '__main__':
-    language = int(sys.argv[2].lower() == 'en')
+    language = int(len(sys.argv) > 2 and sys.argv[2].lower() == 'en')
     try:
-        print(MESSAGES[control(sys.argv[1], language)][language])
+        if sys.argv[1:2] == ['--worker']:
+            worker_entry(sys.argv[1:])
+        else:
+            action, language, background = options(sys.argv[1:])
+            result = control(action, language, background=background, verbose=True)
+            print(MESSAGES[result][language])
     except KeyboardInterrupt:
         print(MESSAGES['stopped'][language])
     except Failure as exc:
