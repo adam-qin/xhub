@@ -39,7 +39,16 @@ async function verify({port, locale, email, password}) {
     // 数据库为 admin，控制台接口使用 ConsoleRole 映射后的名称。
     assert.equal(me.user_role, 'proxy_admin');
     assert.ok(me.user_id);
-    await page.getByTestId('admin-shell').waitFor({state:'visible'});
+    const shell = page.getByTestId('admin-shell');
+    await shell.waitFor({state:'visible'});
+    // 重载控制台后应继续从隔离网关读到当前用户，而非仅凭首次渲染判定成功。
+    const [refreshed] = await Promise.all([
+      page.waitForResponse(r => r.url().startsWith(origin + '/gw/auth/me') && r.ok()),
+      page.reload({waitUntil:'domcontentloaded'}),
+    ]);
+    const current = await refreshed.json();
+    assert.ok(current.user_id === me.user_id && current.user_role === 'proxy_admin');
+    await shell.waitFor({state:'visible'});
     console.log(`PASS ${locale} login, auth/me, admin-shell`);
   } finally {
     await browser.close();

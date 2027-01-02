@@ -32,4 +32,4 @@
 
 2027-01-02 · 决策人：项目负责人（adam-qin） · 原文：“接受 A1、A2，继续”。A1 在 A2 前实施；接受方案不等于测试完成或授权合并、发布。
 
-关联实施单：`支持 Windows 开发实例脱离终端运行并安全重启`。
+关联：[提案 #4](https://github.com/adam-qin/xhub/issues/4) · [实施单 #5](https://github.com/adam-qin/xhub/issues/5) · [本地验收清单](ISSUE.md)。
